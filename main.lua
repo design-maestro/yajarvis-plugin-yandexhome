@@ -732,6 +732,276 @@ local function iot(st, method, path, body, timeout_ms, max_tries)
   return v
 end
 
+local hh_state = {
+  mode = "all",    -- "all" | "selected"
+  selected = {},   -- map[household_id] = true
+  households = {}, -- array of { id = "...", name = "...", devices = N }
+}
+
+local function trim(s)
+  return tostring(s or ""):match("^%s*(.-)%s*$")
+end
+
+local function selected_id_list()
+  local out = {}
+  for id, yes in pairs(hh_state.selected) do
+    if yes then out[#out + 1] = id end
+  end
+  table.sort(out)
+  return out
+end
+
+local function save_hh_state()
+  if not (jarvis and jarvis.store and jarvis.store.set) then return end
+  pcall(jarvis.store.set, "household_mode", hh_state.mode)
+  pcall(jarvis.store.set, "selected_households", selected_id_list())
+  pcall(jarvis.store.set, "households", hh_state.households)
+end
+
+local function load_hh_state()
+  if not (jarvis and jarvis.store and jarvis.store.get) then return end
+  local ok_m, m = pcall(jarvis.store.get, "household_mode")
+  if ok_m and type(m) == "string" and (m == "selected" or m == "all") then
+    hh_state.mode = m
+  end
+  local ok_s, sel = pcall(jarvis.store.get, "selected_households")
+  if ok_s and type(sel) == "table" then
+    hh_state.selected = {}
+    for _, id in ipairs(sel) do
+      if type(id) == "string" and #id > 0 then hh_state.selected[id] = true end
+    end
+  end
+  local ok_h, hhs = pcall(jarvis.store.get, "households")
+  if ok_h and type(hhs) == "table" then
+    hh_state.households = hhs
+  end
+end
+
+local function hh_status_summary()
+  if #hh_state.households == 0 then
+    if hh_state.mode == "selected" and #selected_id_list() > 0 then
+      return "Выбран фильтр домов (список загрузится при первом обращении)"
+    end
+    return "Активны все дома"
+  end
+  local total_dev = 0
+  for _, h in ipairs(hh_state.households) do
+    total_dev = total_dev + (tonumber(h.devices) or 0)
+  end
+  if hh_state.mode ~= "selected" then
+    return "Активны все дома (" .. tostring(total_dev) .. " устр.)"
+  end
+  local names, active_dev = {}, 0
+  for _, h in ipairs(hh_state.households) do
+    if hh_state.selected[h.id] then
+      names[#names + 1] = h.name
+      active_dev = active_dev + (tonumber(h.devices) or 0)
+    end
+  end
+  if #names == 0 then
+    return "Активны все дома (" .. tostring(total_dev) .. " устр.)"
+  end
+  local prefix = (#names == 1) and "Выбран дом: " or "Выбраны дома: "
+  return prefix .. table.concat(names, ", ") .. " (" .. tostring(active_dev) .. " из " .. tostring(total_dev) .. " устр.)"
+end
+
+local function update_hh_status()
+  if jarvis and jarvis.status then
+    pcall(jarvis.status, hh_status_summary())
+  end
+end
+
+local function extract_and_save_households(res)
+  if type(res) ~= "table" then return end
+  local counts = {}
+  for _, d in ipairs(arr(res.devices)) do
+    if type(d) == "table" then
+      local hid = opt_str(d.household_id)
+      if #hid > 0 then counts[hid] = (counts[hid] or 0) + 1 end
+    end
+  end
+  local list = {}
+  for _, h in ipairs(arr(res.households)) do
+    if type(h) == "table" then
+      local hid = opt_str(h.id)
+      if #hid > 0 then
+        list[#list + 1] = {
+          id = hid,
+          name = opt_str(h.name) ~= "" and opt_str(h.name) or hid,
+          devices = counts[hid] or 0,
+        }
+      end
+    end
+  end
+  if #list > 0 then
+    hh_state.households = list
+    if jarvis and jarvis.store and jarvis.store.set then
+      pcall(jarvis.store.set, "households", list)
+    end
+  end
+end
+
+local function filter_households(res)
+  if type(res) ~= "table" then return res end
+  extract_and_save_households(res)
+  if hh_state.mode ~= "selected" then
+    update_hh_status()
+    return res
+  end
+  local valid_selected = {}
+  local any_valid = false
+  for _, h in ipairs(hh_state.households) do
+    if hh_state.selected[h.id] then
+      valid_selected[h.id] = true
+      any_valid = true
+    end
+  end
+  if not any_valid then
+    update_hh_status()
+    return res
+  end
+  local function keep_hh(list)
+    local out = {}
+    for _, item in ipairs(arr(list)) do
+      if type(item) == "table" and (item.household_id == nil or valid_selected[item.household_id] == true) then
+        out[#out + 1] = item
+      end
+    end
+    return out
+  end
+  local total_dev = #arr(res.devices)
+  res.devices = keep_hh(res.devices)
+  res.rooms = keep_hh(res.rooms)
+  res.groups = keep_hh(res.groups)
+  res.scenarios = keep_hh(res.scenarios)
+  update_hh_status()
+  if jarvis and jarvis.log then
+    jarvis.log("Яндекс Умный дом: " .. hh_status_summary() .. " (после фильтра: " .. tostring(#res.devices) .. " из " .. tostring(total_dev) .. ")")
+  end
+  return res
+end
+
+local function build_pick_options()
+  local opts = {}
+  local total_dev = 0
+  for _, h in ipairs(hh_state.households) do
+    total_dev = total_dev + (tonumber(h.devices) or 0)
+    local active = (hh_state.mode == "selected" and hh_state.selected[h.id] == true)
+    local mark = active and "✓ " or "○ "
+    opts[#opts + 1] = {
+      value = h.id,
+      label = mark .. h.name .. " (" .. tostring(h.devices or 0) .. " устр.)",
+    }
+  end
+  local all_mark = (hh_state.mode ~= "selected") and "✓ " or "○ "
+  opts[#opts + 1] = {
+    value = "__ALL__",
+    label = all_mark .. "Все дома (" .. tostring(total_dev) .. " устр.)",
+  }
+  return opts
+end
+
+local function build_toggle_prompt()
+  local opts = build_pick_options()
+  opts[#opts + 1] = {
+    value = "__DONE__",
+    label = "✓ Готово (закрыть)",
+  }
+  return {
+    step = "toggle",
+    type = "select",
+    label = "Нажмите дом, чтобы включить или убрать его",
+    options = opts,
+  }
+end
+
+local function panel_action(req)
+  req = type(req) == "table" and req or {}
+  local action = trim(req.action)
+  local step = trim(req.step)
+  local val = trim(req.value)
+
+  if account_state and opt_str(account_state.token) ~= "" then
+    local ok_raw, raw = pcall(iot, account_state, "GET", { "user", "info" }, nil, 6000)
+    if ok_raw and type(raw) == "table" then
+      extract_and_save_households(raw)
+    end
+  end
+
+  if #hh_state.households == 0 then
+    return {
+      message = "Список домов ещё не загружен. Откройте вкладку «Умный дом» или позовите колонку один раз, затем нажмите кнопку снова.",
+    }
+  end
+
+  if action == "pick-household" then
+    if step == "pick" and val ~= "" then
+      if val == "__ALL__" then
+        hh_state.mode = "all"
+        hh_state.selected = {}
+      else
+        hh_state.mode = "selected"
+        hh_state.selected = { [val] = true }
+      end
+      save_hh_state()
+      if account_state then invalidate(account_state) end
+      update_hh_status()
+      return { message = hh_status_summary() }
+    end
+    return {
+      message = hh_status_summary(),
+      prompt = {
+        step = "pick",
+        type = "select",
+        label = "Выберите дом",
+        options = build_pick_options(),
+      },
+    }
+  elseif action == "toggle-households" then
+    if step == "toggle" and val ~= "" then
+      if val == "__DONE__" then
+        update_hh_status()
+        return { message = hh_status_summary() }
+      elseif val == "__ALL__" then
+        hh_state.mode = "all"
+        hh_state.selected = {}
+        save_hh_state()
+        if account_state then invalidate(account_state) end
+        update_hh_status()
+        return { message = hh_status_summary() }
+      else
+        if hh_state.mode ~= "selected" then
+          hh_state.mode = "selected"
+          hh_state.selected = { [val] = true }
+        else
+          if hh_state.selected[val] then
+            hh_state.selected[val] = nil
+          else
+            hh_state.selected[val] = true
+          end
+          if #selected_id_list() == 0 then
+            hh_state.mode = "all"
+            hh_state.selected = {}
+          end
+        end
+        save_hh_state()
+        if account_state then invalidate(account_state) end
+        update_hh_status()
+        return {
+          message = hh_status_summary(),
+          prompt = build_toggle_prompt(),
+        }
+      end
+    end
+    return {
+      message = hh_status_summary(),
+      prompt = build_toggle_prompt(),
+    }
+  end
+
+  error("Неизвестное действие карточки: " .. action)
+end
+
 local function get_catalog(st, force, timeout_ms)
   if st.token == "" then error("Яндекс Умный дом не подключён") end
   if not force then
@@ -741,6 +1011,7 @@ local function get_catalog(st, force, timeout_ms)
   local epoch = st.epoch
   local ok, res = pcall(iot, st, "GET", { "user", "info" }, nil, timeout_ms)
   if ok then
+    res = filter_households(res)
     if st.epoch == epoch then
       st.catalog = res
       st.at = jarvis.now()
@@ -1097,6 +1368,8 @@ local function fast_cmd(st, text, room, alice)
 end
 
 return {
+  init = function() load_hh_state(); update_hh_status() end,
+  panel_action = panel_action,
   tools = READ_TOOLS,
   service = function(req)
     assert(req.method == "yandexhome", "Неизвестный сервис")
